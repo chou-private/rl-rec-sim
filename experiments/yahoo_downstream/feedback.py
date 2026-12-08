@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional as F
 
 from experiments.yahoo_em.model import CategoricalDeepFM
-from .core import QNetwork, Replay, double_target, masked_argmax, state_vector, load_artifacts
+from .core import digest, QNetwork, Replay, double_target, masked_argmax, state_vector, load_artifacts
 
 
 def save(path, obj):
@@ -56,14 +56,50 @@ def feedback_tables(raw, ids, cal, marginal, rate, prior):
         reference = marginal
         if name == "common":
             reference = marginal[cal].mean(0)
-        lo = np.zeros((len(ids), 1))
-        hi = 1 / w.min(1, keepdims=True)
-        for _ in range(48):
-            mid = (lo + hi) / 2
-            below = (reference * np.minimum(1, mid*w)).sum(1, keepdims=True) < rate
-            lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
-        tables[name] = np.minimum(1, hi*w)
+        tables[name] = match_rate(w, reference, rate)
     return tables
+
+
+def match_rate(w, reference, rate):
+    lo = np.zeros((len(w), 1))
+    hi = 1 / w.min(1, keepdims=True)
+    for _ in range(48):
+        mid = (lo + hi) / 2
+        below = (reference * np.minimum(1, mid*w)).sum(1, keepdims=True) < rate
+        lo, hi = np.where(below, mid, lo), np.where(below, hi, mid)
+    return np.minimum(1, hi*w)
+
+
+
+@torch.no_grad()
+def equation7_tables(args, ids, pools, marginal):
+    from experiments.yahoo_recording.core import Recording
+
+    root = args.recording_root
+    splits = json.loads((root/'splits.json').read_text())
+    for name, indices in pools.items():
+        if sorted(ids[indices].tolist()) != sorted(splits[name]):
+            raise ValueError(f'Recording and DeepFM user splits differ: {name}')
+    answers = args.raw/'ydata-ymusic-rating-study-v1_0-survey-answers.txt'
+    hashes = json.loads((root/'data_audit.json').read_text())['sha256']
+    if digest(answers) != hashes['survey-answers']:
+        raise ValueError('Recording model questionnaire mismatch')
+    features = (np.loadtxt(answers, dtype=int)[ids-1, 1:6]-3)/2
+    hidden = json.loads((root/'config.json').read_text())['args']['hidden']
+    model = Recording(torch.full((5,), .1), True, hidden)
+    checkpoint = root/f'seed_{args.seed}/own.pt'
+    model.load_state_dict(torch.load(checkpoint, map_location='cpu', weights_only=True))
+    raw = model.eval()(torch.as_tensor(features, dtype=torch.float32)).numpy()
+    if not np.all((raw > 0) & (raw < 1)):
+        raise ValueError('Invalid equation (7) output')
+    scaled = match_rate(raw.astype(np.float64), marginal, args.rate)
+    achieved = (scaled*marginal).sum(1)
+    if not np.allclose(achieved, args.rate, atol=1e-7):
+        raise ValueError('Calibration failed')
+    save(args.output/'recording_audit.json', dict(checkpoint_sha256=digest(checkpoint),
+         raw_mean_reference_rate=float((raw*marginal).sum(1).mean()),
+         scaled_mean_reference_rate=float(achieved.mean()), clipped_cells=int((scaled==1).sum())))
+    return {'eq7_raw':raw, 'eq7_scaled':scaled}
 
 
 def episode(policy, user, emb, cdf, expected, table, bonus, args, rng, learn=None):
@@ -128,7 +164,10 @@ def run(args):
     expected = matrices['B']
     p = rating_distribution(args.em_root, args.seed, expected, args.device)
     marginal = p.mean(1, dtype=np.float64)
-    tables = feedback_tables(args.raw, ids, pools['calibration'], marginal, args.rate, args.prior)
+    if args.recording_root:
+        tables = equation7_tables(args, ids, pools, marginal)
+    else:
+        tables = feedback_tables(args.raw, ids, pools['calibration'], marginal, args.rate, args.prior)
     np.savez(out/'feedback_tables.npz', user_ids=ids, **tables)
     np.cumsum(p, axis=2, out=p)
     p[:, :, -1] = 1.
@@ -162,6 +201,7 @@ def run(args):
                 while learn['steps'] < learn['limit']:
                     episode(policy,int(rng.choice(pools['calibration'])),emb,p,expected,table,bonus,args,env,learn)
                 _, metrics = evaluate(pools['validation'],1)
+                print(f'{arm} epoch {epoch+1}/{args.epochs} validation return {metrics["mean_return"]:.4f}', flush=True)
                 if metrics['mean_return'] > best:
                     best = metrics['mean_return']
                     torch.save(policy.state_dict(),out/f'{arm}.pt')
@@ -178,6 +218,7 @@ def run(args):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--em-root',type=Path,required=True)
+    parser.add_argument('--recording-root',type=Path,help='Run four equation (7) arms using the frozen own-questionnaire checkpoint')
     parser.add_argument('--output',type=Path,required=True)
     parser.add_argument('--raw',type=Path,default=Path('data/YahooR3/data_raw'))
     parser.add_argument('--device',default='cpu')
