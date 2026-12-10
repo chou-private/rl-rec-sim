@@ -11,9 +11,11 @@ def patterns(values, threshold=.2):
     x = np.asarray(values, float)
     x = x / np.maximum(x.max(1, keepdims=True), 1e-12)
     low, high, middle = x[:,:2].mean(1), x[:,3:].mean(1), x[:,2]
-    flat = np.ptp(x, axis=1) < threshold
-    ushape = (low-middle >= threshold) & (high-middle >= threshold)
-    return np.select([flat,ushape,high-low>=threshold,low-high>=threshold], [3,2,0,1],default=4)
+    # Treat exact mathematical threshold values consistently (e.g. 1 - 4/5).
+    tol = 1e-10
+    flat = np.ptp(x, axis=1) < threshold - tol
+    ushape = (low-middle >= threshold - tol) & (high-middle >= threshold - tol)
+    return np.select([flat,ushape,high-low>=threshold-tol,low-high>=threshold-tol], [3,2,0,1],default=4)
 
 
 def consistency(q, propensity, ids, pools, output):
